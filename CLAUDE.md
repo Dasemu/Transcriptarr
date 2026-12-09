@@ -22,12 +22,37 @@ FastAPI backend under `backend/` (API routers in `backend/api`, core services in
 
 ## Workflow quirks
 - No backend linter/formatter (ruff/black/flake8) and no automated test suite (pytest/vitest) are configured yet. Do not assume `npm run lint` passes — it has no config.
-- Single `frontend/package.json` version field; there is no root `package.json`/`pyproject.toml`, so the release workflow tracks the version in the root `VERSION` file.
+- Single `frontend/package.json` version field; there is no root `package.json`/`pyproject.toml`, so the version lives in the root `VERSION` file (listed in `.github/version-files`).
 
-- CI runs on both Gitea (`.gitea/workflows/ci.yml`) and GitHub (`.github/workflows/ci.yml`); keep them in sync. Versioning and the Gitea release (`version.yml`) exist only under `.gitea/workflows/`; the GitHub release (`.github/workflows/release.yml`) is created when the `v*` tag reaches GitHub.
 
 ## Deployment
 Not yet documented here; no deployment workflow exists in this repo.
 
 ## Gotchas
 - `models/`, `transcriptarr.db`, and `.env` are gitignored — expected to be created at runtime, not committed.
+
+## Git workflow
+
+```
+feat/* ─┐
+fix/*  ─┴─► development ──(release PR)──► main
+                            hotfix/* ───► main
+```
+
+- `main` holds released code; `development` is the integration branch and the default branch.
+  Both are protected: no deletion, no force push, no direct commits. Changes land only through
+  PRs with green CI.
+- New work: branch from `development` as `feat/<topic>` or `fix/<topic>` and open the PR against
+  `development`. This also applies to Claude Code worktrees and cloud sessions: never use
+  `claude/*` or other prefixes, and never target `main` from a feature branch.
+- Urgent production fix: branch from `main` as `hotfix/<topic>` and open the PR against `main`.
+  CI merges `main` back into `development` afterwards.
+- Release: PR from `development` to `main`, merged with a merge commit (no squash or rebase).
+- Head branches are deleted automatically after the merge.
+- CI (`.github/workflows/ci.yml`, job `ci`) runs lint, tests and build on every push to every
+  branch and on every PR. It must pass before merging.
+- Versioning is automatic (`.github/workflows/version.yml`), `X.Y.Z` starting at `1.0.0`:
+  a merge into `development` bumps Z; `development` → `main` bumps Y and resets Z; `hotfix/*` →
+  `main` bumps Z. Every bump on `main` is tagged `vX.Y.Z`. X is only bumped by hand, in a PR that
+  edits the files listed in `.github/version-files`. Never change the version otherwise, and leave
+  `version-bot` commits alone.

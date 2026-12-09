@@ -1,0 +1,111 @@
+name: Version
+
+# X.Y.Z lives in the files listed in .github/version-files (see .github/scripts/version.py).
+#   merge into development (feat/*, fix/*)  -> Z + 1
+#   merge development into main (release)   -> Y + 1, Z = 0, tag vX.Y.Z
+#   merge hotfix/* into main                -> Z + 1, tag vX.Y.Z
+# After every bump on main, main is merged back into development.
+# X is only bumped by hand (PR that edits the version files).
+# Pushes use the DEPLOY_KEY secret: a write deploy key that may bypass the branch protection.
+
+on:
+  push:
+    branches: [main, development]
+
+concurrency:
+  group: version-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    if: >-
+      !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !startsWith(github.event.head_commit.message, 'chore: sync main into development')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Configure git and SSH push
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY" || { echo "::error::DEPLOY_KEY secret missing"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          if [ "${GITEA_ACTIONS:-}" = true ]; then
+            url="ssh://gitea@git.zenvairo.es:2222/${GITHUB_REPOSITORY}.git"
+          else
+            url="git@github.com:${GITHUB_REPOSITORY}.git"
+          fi
+          git remote set-url --push origin "$url"
+          git config core.sshCommand "ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git config user.name "version-bot"
+          git config user.email "version-bot@users.noreply.local"
+
+      - name: Bump
+        id: bump
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          kind=patch
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            git fetch -q origin development || true
+            parent2=$(git rev-parse -q --verify "$EVENT_SHA^2" || true)
+            if printf '%s' "$EVENT_MSG" | head -n1 | grep -Eq "from ([^ ]+/)?development( |$)" \
+               || { [ -n "$parent2" ] && git merge-base --is-ancestor "$parent2" origin/development; }; then
+              kind=minor
+            fi
+          fi
+          new=$(python3 .github/scripts/version.py bump "$kind")
+          echo "Bump $kind -> $new"
+          git commit -qam "chore(release): v$new"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            git tag -a "v$new" -m "v$new"
+            git push origin "v$new"
+          fi
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+      - name: Merge main back into development
+        if: github.ref_name == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin development
+          git checkout -q -B development origin/development
+          dev_version=$(python3 .github/scripts/version.py get)
+          msg="chore: sync main into development"
+          if ! git merge -q --no-ff -m "$msg" origin/main; then
+            # Only version files and lockfiles may conflict; anything else needs a human.
+            others=$(git diff --name-only --diff-filter=U | grep -vxF -f <(cat .github/version-files; printf '%s\n' Cargo.lock package-lock.json uv.lock) || true)
+            if [ -n "$others" ]; then
+              git merge --abort
+              echo "::warning::main -> development conflicts in: $others. Opening a PR instead."
+              title="chore: sync main into development"
+              if [ "${GITEA_ACTIONS:-}" = true ]; then
+                curl -fsS -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" \
+                  "$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/pulls" \
+                  -d "{\"base\":\"development\",\"head\":\"main\",\"title\":\"$title\"}" || true
+              else
+                gh pr create --base development --head main --title "$title" --body "Automatic back-merge after a release." || true
+              fi
+              exit 0
+            fi
+            git checkout -q --theirs -- $(git diff --name-only --diff-filter=U)
+            python3 .github/scripts/version.py set "$(python3 .github/scripts/version.py max "$dev_version" "${{ steps.bump.outputs.new }}")"
+            git add -A
+            git commit -qm "$msg"
+          fi
+          git push origin HEAD:development
