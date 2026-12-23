@@ -87,25 +87,26 @@ jobs:
           git checkout -q -B development origin/development
           dev_version=$(python3 .github/scripts/version.py get)
           msg="chore: sync main into development"
+          new="${{ steps.bump.outputs.new }}"
+          # Give development main's version first: both branches then change the version lines
+          # the same way, so git merges them and keeps every other change made on either side.
+          python3 .github/scripts/version.py set "$new"
+          git diff --quiet || git commit -qam "chore: align version with main"
           if ! git merge -q --no-ff -m "$msg" origin/main; then
-            # Only version files and lockfiles may conflict; anything else needs a human.
-            others=$(git diff --name-only --diff-filter=U | grep -vxF -f <(cat .github/version-files; printf '%s\n' Cargo.lock package-lock.json uv.lock) || true)
-            if [ -n "$others" ]; then
-              git merge --abort
-              echo "::warning::main -> development conflicts in: $others. Opening a PR instead."
-              title="chore: sync main into development"
-              if [ "${GITEA_ACTIONS:-}" = true ]; then
-                curl -fsS -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" \
-                  "$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/pulls" \
-                  -d "{\"base\":\"development\",\"head\":\"main\",\"title\":\"$title\"}" || true
-              else
-                gh pr create --base development --head main --title "$title" --body "Automatic back-merge after a release." || true
-              fi
-              exit 0
+            # A real conflict: never take a whole file from one side; a human resolves it in a PR.
+            others=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            git merge --abort
+            echo "::warning::main -> development conflicts in: $others. Opening a PR instead."
+            title="chore: sync main into development"
+            if [ "${GITEA_ACTIONS:-}" = true ]; then
+              curl -fsS -X POST -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" \
+                "$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/pulls" \
+                -d "{\"base\":\"development\",\"head\":\"main\",\"title\":\"$title\"}" || true
+            else
+              gh pr create --base development --head main --title "$title" --body "Automatic back-merge after a release." || true
             fi
-            git checkout -q --theirs -- $(git diff --name-only --diff-filter=U)
-            python3 .github/scripts/version.py set "$(python3 .github/scripts/version.py max "$dev_version" "${{ steps.bump.outputs.new }}")"
-            git add -A
-            git commit -qm "$msg"
+            exit 0
           fi
+          python3 .github/scripts/version.py set "$(python3 .github/scripts/version.py max "$dev_version" "$new")"
+          git diff --quiet || git commit -qa --amend --no-edit
           git push origin HEAD:development
